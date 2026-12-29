@@ -38,7 +38,80 @@ function remaining(d,now=Date.now()){let end=dateMS(d.seasonEndEstimate);return 
 function catchup(gap,days){return Number.isFinite(days)&&days>0?Math.ceil(gap/days):null}
 function elapsed(h){if(!Number.isFinite(h))return '—';return h<1?Math.max(1,Math.round(h*60))+'m':h<24?h.toFixed(1)+'h':(h/24).toFixed(1)+'d'}
 function signed(n){return Number.isFinite(n)?(n>0?'+':'')+fmt(n):'—'}
-const state={data:null,published:null,selected:668,ninja:8369,chartIds:new Set([980,402,259,551,668]),imported:false,timer:null};
+const FEED='https://ninjakaizen.com/live/clan-ranking';
+const ARCHIVE='https://raw.githubusercontent.com/zulhafiezy/ninja-clan-intel/main/data/rankings.json';
+// Enable only after the source administrator confirms cross-origin access.
+const DIRECT_APPROVED=false;
+const END=Date.parse('2027-01-17T05:00:00Z');
+const state={data:null,published:null,auto:null,selected:668,ninja:8369,chartIds:new Set([980,402,259,551,668]),imported:false,refreshing:false,archiveError:false,stream:null,live:null,livePrevious:null,liveMode:'off',liveTimer:null};
+function normalizeEvent(rows){
+ if(!Array.isArray(rows)||rows.length!==20)throw Error('Incomplete live ranking.');
+ let prev=null,top=null;const ids=new Set();
+ return rows.map((r,i)=>{
+  if(!r||!int(r.id)||r.id===0||ids.has(r.id)||typeof r.name!=='string'||!r.name.trim()||r.name.length>150||!int(r.reputation)||!int(r.totalMembers)||!int(r.maxMembers)||r.maxMembers===0||r.maxMembers>1000||r.totalMembers>r.maxMembers)throw Error('Invalid live clan data.');
+  ids.add(r.id);if(top===null)top=r.reputation;
+  if((prev!==null&&r.reputation>prev)||r.gap!==top-r.reputation||r.interval!==(prev===null?0:prev-r.reputation))throw Error('Inconsistent live standings.');
+  prev=r.reputation;return {id:r.id,name:r.name,rank:i+1,reputation:r.reputation,members:r.totalMembers,capacity:r.maxMembers};
+ });
+}
+function validateArchive(a){
+ if(!a||a.schemaVersion!==1||a.season!=='31'||a.source!==FEED||!a.latest||!a.previous||!Array.isArray(a.hourly)||a.hourly.length>500||!a.hourly.length)throw Error('Invalid automatic archive.');
+ const byTime=new Map();for(const v of [...a.hourly,a.previous,a.latest]){
+  if(!v||!Array.isArray(v.clans)||v.clans.length!==20||!Number.isFinite(dateMS(v.capturedAt))||dateMS(v.capturedAt)>=END)throw Error('Invalid archived event.');
+  if(v.clans.some((c,i)=>c.rank!==i+1||(i>0&&c.reputation>v.clans[i-1].reputation)))throw Error('Invalid archived order.');
+  byTime.set(v.capturedAt,v);
+ }
+ const v=validate({schemaVersion:1,season:'31',snapshots:[...byTime.values()]});
+ if(dateMS(getLatest(v).capturedAt)!==dateMS(a.latest.capturedAt)||dateMS(a.previous.capturedAt)>=dateMS(a.latest.capturedAt))throw Error('Invalid archive chronology.');
+ return {...a,snapshots:v.snapshots};
+}
+function mergeSnapshots(base,extra){
+ const map=new Map(base.snapshots.map(s=>[dateMS(s.capturedAt),s]));
+ for(const s of extra||[])map.set(dateMS(s.capturedAt),s);
+ return {...base,snapshots:[...map.values()].sort((a,b)=>dateMS(a.capturedAt)-dateMS(b.capturedAt))};
+}
+function overlayLive(base){
+ if(!state.live||dateMS(state.live.capturedAt)<=dateMS(getLatest(base).capturedAt))return base;
+ return mergeSnapshots(base,[state.livePrevious,state.live].filter(s=>s&&dateMS(s.capturedAt)>dateMS(getLatest(base).capturedAt)));
+}
+function sameClans(a,b){return JSON.stringify(a)===JSON.stringify(b)}
+function applyPublished(){
+ if(state.imported||!state.published)return;
+ state.data=overlayLive(state.published);renderAll();
+}
+function closeLive(mode='off'){
+ if(state.stream){state.stream.close();state.stream=null}
+ clearTimeout(state.liveTimer);state.liveTimer=null;state.liveMode=mode;
+ // Retain last successful live snapshot until archive catches up. Status is
+ // always explicitly disconnected, never label a disconnected feed as live.
+ if(state.published&&!state.imported)applyPublished();
+ else if(state.data)renderStatus();
+}
+function liveConnect(){
+ if(state.imported||state.stream){closeLive('off');return}
+ if(!DIRECT_APPROVED){state.liveMode='awaiting';if(state.data)renderStatus();return}
+ if(!state.published||Date.now()>=END){state.liveMode='closed';if(state.data)renderStatus();return}
+ if(typeof EventSource!=='function'){state.liveMode='unavailable';renderStatus();return}
+ state.liveMode='connecting';renderStatus();
+ const stream=new EventSource(FEED,{withCredentials:false});state.stream=stream;
+ const timeout=()=>{clearTimeout(state.liveTimer);state.liveTimer=setTimeout(()=>{if(state.stream===stream)closeLive('unavailable')},20000)};
+ timeout();
+ stream.onmessage=e=>{
+  if(state.stream!==stream||state.imported)return;
+  if(Date.now()>=END){closeLive('closed');return}
+  try{
+   const clans=normalizeEvent(JSON.parse(e.data)),previous=state.live||getLatest(state.published);
+   if(clans.reduce((a,c)=>a+c.reputation,0)<previous.clans.reduce((a,c)=>a+c.reputation,0)*.20)throw Error('Possible season reset.');
+   const changed=!sameClans(previous.clans,clans),wasLive=state.liveMode==='live';
+   if(changed&&state.live)state.livePrevious=state.live;
+   state.live={capturedAt:new Date().toISOString(),clans};state.liveMode='live';timeout();
+   if(changed||!wasLive||!state.data)applyPublished();
+   else{state.data=overlayLive(state.published);renderStatus();}
+  }catch{closeLive('unavailable')}
+ };
+ stream.onerror=()=>{if(state.stream===stream)closeLive('unavailable')};
+}
+
 function getPref(key,def){try{return JSON.parse(localStorage.getItem(key))??def}catch{return def}}
 function setPref(key,v){try{localStorage.setItem(key,JSON.stringify(v))}catch{}}
 function currentClan(){return getLatest(state.data).clans.find(c=>c.id===state.selected)}
@@ -53,7 +126,27 @@ function options(el,items,val){el.innerHTML=items.map(x=>'<option value="'+esc(x
 function kpi(label,value,hint){return '<div class="kpi"><span>'+esc(label)+'</span><strong>'+esc(value)+'</strong><small>'+esc(hint)+'</small></div>'}
 function renderKpis(){const c=currentClan(),top=leader(),days=remaining(state.data),d=deltas(state.data,c.id),gap=top.reputation-c.reputation;$('kpis').innerHTML=kpi('My clan',c.name,c.members+'/'+c.capacity+' members')+kpi('Season rank','#'+c.rank,fmt(c.reputation)+' rep')+kpi('Gap to leader',compact(gap),c.rank===1?'Currently leading':'vs '+top.name)+kpi('Rep change',signed(d?.change),d?'In last observed '+elapsed(d.hours):'Awaiting next snapshot');}
 function renderClock(){const days=remaining(state.data);if(days===null){$('countdown').textContent='Season end not verified';return}if(days<=0){$('countdown').textContent='Estimated season end reached';return}const h=Math.floor(days*24),m=Math.floor(days*1440)%60;$('countdown').textContent='~ '+Math.floor(h/24)+'d '+(h%24)+'h '+m+'m left';}
-function renderStatus(){const latest=getLatest(state.data),age=(Date.now()-dateMS(latest.capturedAt))/3600000;$('season').textContent='SEASON '+state.data.season;$('updated').textContent=dateFmt(latest.capturedAt);$('fresh').textContent=state.imported?'● LOCAL IMPORT':age>30?'● SNAPSHOT STALE':'● PUBLISHED SNAPSHOT';$('fresh').classList.toggle('stale',age>30);$('status').textContent=(state.imported?'Local imported record. ':'Last verified snapshot. ')+(age>30?'Data is older than 30 hours. ':'')+'Not a real-time game feed.';renderClock();}
+function renderStatus(){
+ const latest=getLatest(state.data),age=(Date.now()-dateMS(latest.capturedAt))/60000;
+ const live=!state.imported&&state.liveMode==='live'&&state.stream&&state.live===latest&&age<1;
+ const automated=!state.imported&&state.auto&&state.auto.mode==='github-actions'&&dateMS(state.auto.latest.capturedAt)===dateMS(latest.capturedAt);
+ const stale=age>(state.auto||state.live?30:1800);
+ $('season').textContent='SEASON '+state.data.season;$('updated').textContent=dateFmt(latest.capturedAt);
+ $('fresh').textContent=state.imported?'● LOCAL IMPORT':live?'● LIVE STREAM':stale?'● DATA STALE':automated?'● AUTO SNAPSHOT':'● SAVED SNAPSHOT';
+ $('fresh').classList.toggle('stale',!live&&stale);$('fresh').classList.toggle('live',!!live);
+ $('live-connect').textContent=state.stream?'■ Stop live':DIRECT_APPROVED?'◉ Try live feed':'◉ Live pending';
+ $('live-connect').disabled=!DIRECT_APPROVED||state.imported||Date.now()>=END;
+ let msg=state.imported?'Imported locally; automatic updates paused.':live?'Connected to official live stream.':automated?'GitHub Actions snapshot · scheduled every 10 min (may be delayed).':'Showing last verified saved data.';
+ if(!state.imported&&!live){
+  if(state.liveMode==='connecting')msg+=' Connecting to live feed…';
+  else if(state.liveMode==='unavailable')msg+=' Direct live feed unavailable; using fallback.';
+  else if(state.liveMode==='closed')msg+=' Season capture window closed.';
+  else msg+=DIRECT_APPROVED?' Direct live ready to try.':' Direct live awaiting source permission.';
+  if(state.archiveError)msg+=' Automatic archive could not be checked.'; else if(!automated&&state.auto?.mode==='seed')msg+=' Automatic capture pending authorization.';
+  if(stale)msg+=' Data is stale.';
+ }
+ $('status').textContent=msg;renderClock();
+}
 function renderChart(){
  const d=state.data,clans=allClans().slice(0,9),snaps=d.snapshots;
  $('chart-controls').innerHTML=clans.map((c,i)=>'<button data-chart="'+c.id+'" aria-pressed="'+state.chartIds.has(c.id)+'"><i style="--color:'+color[i%color.length]+'"></i>'+esc(c.name)+'</button>').join('');
@@ -66,7 +159,7 @@ function renderChart(){
  let labels=new Set([0,snaps.length-1]);if(snaps.length>=4)for(let i=1;i<4;i++)labels.add(Math.round(i*(snaps.length-1)/4));for(let i of labels){let xx=x(ts[i]),lab=shortTime(snaps[i].capturedAt);body+='<line x1="'+xx+'" x2="'+xx+'" y1="'+mt+'" y2="'+(H-mb)+'" stroke="#3e3838"/><text x="'+xx+'" y="'+(H-mb+20)+'" text-anchor="'+(i===0&&snaps.length>1?'start':i===snaps.length-1&&snaps.length>1?'end':'middle')+'">'+esc(lab)+'</text>'}
  for(let c of show){const col=color[clans.findIndex(v=>v.id===c.id)%color.length];let path='',last=false,pts='';snaps.forEach((s,i)=>{let p=s.clans.find(a=>a.id===c.id);if(!p){last=false;return}let xx=x(ts[i]),yy=y(p.reputation);path+=(last?'L':'M')+xx+' '+yy+' ';last=true;pts+='<circle cx="'+xx+'" cy="'+yy+'" r="3.3" fill="'+col+'" stroke="#1d1b1c"><title>'+esc(c.name+' — '+fmt(p.reputation)+' · '+dateFmt(s.capturedAt))+'</title></circle>'});body+='<path d="'+path+'" fill="none" stroke="'+col+'" stroke-width="2.8" stroke-linecap="round" stroke-linejoin="round"/>'+pts;}
  $('chart').innerHTML='<svg viewBox="0 0 '+W+' '+H+'" role="img" aria-label="Actual captured reputation samples for selected clans">'+body+'</svg>';
- $('chart-note').textContent=snaps.length+' verified snapshots; intervals use actual capture timestamps. Daily history accumulates as new snapshots are added.';
+ $('chart-note').textContent=snaps.length+' verified samples; long-term archive is hourly, with latest observations. Roster and history timestamps are separate.';
 }
 function renderRank(){
  const c=currentClan(),all=allClans(),top=leader(),days=remaining(state.data),query=$('clan-search').value.trim().toLowerCase();
@@ -108,28 +201,41 @@ function renderHistory(){
  $('movement').innerHTML='<div class="note-box"><b>'+mov.kept.length+'/'+m.length+' retained ('+pct.toFixed(0)+'%)</b><br>'+mov.new.length+' new in current snapshot · '+mov.absent.length+' previous characters absent.</div>'+fromRows+rows(mov.absent,'Not in current roster');
 }
 function renderAll(){if(!state.data)return;const c=currentClan();if(!c)state.selected=allClans()[0].id;options($('clan-select'),allClans(),state.selected);renderStatus();renderKpis();renderRank();renderChart();renderRosterSummary();renderNinja();renderMembers();renderHistory();}
+async function getJSON(url){
+ const controller=new AbortController(),timer=setTimeout(()=>controller.abort(),12000);
+ try{const r=await fetch(url,{cache:'no-store',signal:controller.signal});if(!r.ok)throw Error('Data unavailable ('+r.status+').');return await r.json()}finally{clearTimeout(timer)}
+}
 async function loadPublished(){
- const r=await fetch('data/season31.json?t='+Date.now(),{cache:'no-store'});
- if(!r.ok)throw Error('Published snapshot unavailable ('+r.status+').');return validate(await r.json());
+ const previous=state.published;
+ const [base,archive]=await Promise.allSettled([getJSON('data/season31.json?t='+Date.now()).then(validate),getJSON(ARCHIVE+'?t='+Math.floor(Date.now()/120000)).then(validateArchive)]);
+ if(base.status!=='fulfilled'&&!previous)throw Error('Published baseline unavailable.');
+ const stable=base.status==='fulfilled'?base.value:previous;
+ state.archiveError=archive.status!=='fulfilled';
+ if(archive.status==='fulfilled'&&(!state.auto||dateMS(archive.value.latest.capturedAt)>=dateMS(state.auto.latest.capturedAt)))state.auto=archive.value;
+ if(!state.auto){try{state.auto=validateArchive(await getJSON('data/rankings.json'))}catch{}}
+ return mergeSnapshots(stable,state.auto?.snapshots||[]);
 }
 async function refresh(){
- $('refresh').disabled=true;
- try{state.published=await loadPublished();if(!state.imported){state.data=state.published;renderAll()}else $('import-message').textContent='Published snapshot checked. Local imported data is still selected.';}
+ if(state.refreshing)return;
+ state.refreshing=true;$('refresh').disabled=true;
+ try{state.published=await loadPublished();if(!state.imported)applyPublished();else $('import-message').textContent='Published data checked. Local imported data is still selected.';}
  catch(e){$('status').textContent='Refresh failed: '+e.message+' '+(state.data?'Showing last loaded snapshot.':'No data loaded.');$('fresh').textContent='● REFRESH FAILED';$('fresh').classList.add('stale');}
- finally{$('refresh').disabled=false;}
+ finally{state.refreshing=false;$('refresh').disabled=false;}
 }
 async function init(){
  state.selected=getPref('nci-clan',668);state.ninja=getPref('nci-ninja',8369);
  let local=getPref('nci-import',null);if(local)try{state.data=validate(local);state.imported=true;renderAll()}catch{try{localStorage.removeItem('nci-import')}catch{}}
+ $('live-connect').addEventListener('click',liveConnect);
+ document.addEventListener('visibilitychange',()=>{if(document.hidden&&state.stream)closeLive('off');});
  $('clan-select').addEventListener('change',e=>{state.selected=Number(e.target.value);setPref('nci-clan',state.selected);renderAll()});
  $('ninja-select').addEventListener('change',e=>{state.ninja=Number(e.target.value);setPref('nci-ninja',state.ninja);renderNinja();renderMembers()});
  $('chart-controls').addEventListener('click',e=>{let b=e.target.closest('[data-chart]');if(!b)return;let id=Number(b.dataset.chart);state.chartIds.has(id)?state.chartIds.delete(id):state.chartIds.add(id);renderChart()});
  $('clan-search').addEventListener('input',()=>state.data&&renderRank());$('member-search').addEventListener('input',()=>state.data&&renderMembers());$('roster-filter').addEventListener('change',()=>state.data&&renderMembers());$('refresh').addEventListener('click',refresh);
- $('import').addEventListener('change',async e=>{try{let file=e.target.files[0];if(!file)return;if(file.size>15*1024*1024)throw Error('File too large (15 MB maximum).');let v=validate(JSON.parse(await file.text()));state.data=v;state.imported=true;setPref('nci-import',v);renderAll();$('import-message').textContent='Imported locally. The published file and game data were not changed.';}catch(err){$('import-message').textContent='Import rejected: '+err.message;}finally{e.target.value=''}});
+ $('import').addEventListener('change',async e=>{try{let file=e.target.files[0];if(!file)return;if(file.size>15*1024*1024)throw Error('File too large (15 MB maximum).');let v=validate(JSON.parse(await file.text()));closeLive('off');state.data=v;state.imported=true;setPref('nci-import',v);renderAll();$('import-message').textContent='Imported locally. The published file and game data were not changed.';}catch(err){$('import-message').textContent='Import rejected: '+err.message;}finally{e.target.value=''}});
  $('export').addEventListener('click',()=>{if(!state.data)return;let a=document.createElement('a'),url=URL.createObjectURL(new Blob([JSON.stringify(state.data,null,2)],{type:'application/json'}));a.href=url;a.download='ninja-clan-intel-season-'+state.data.season+'.json';a.click();setTimeout(()=>URL.revokeObjectURL(url),1000)});
- $('reset').addEventListener('click',()=>{try{localStorage.removeItem('nci-import')}catch{}state.imported=false;state.data=state.published;if(state.data)renderAll();else refresh();$('import-message').textContent='Local import cleared. Showing published snapshots.'});
+ $('reset').addEventListener('click',()=>{try{localStorage.removeItem('nci-import')}catch{}state.imported=false;state.live=null;state.livePrevious=null;state.data=state.published;if(state.data)renderAll();else refresh();$('import-message').textContent='Local import cleared. Showing published snapshots.'});
  function nav(){let x=location.hash.slice(1)||'overview';document.querySelectorAll('[data-nav]').forEach(a=>a.classList.toggle('active',a.dataset.nav===x))}
- addEventListener('hashchange',nav);nav();await refresh();setInterval(()=>{if(state.data)renderClock()},60000);setInterval(()=>{if(!document.hidden&&!state.imported)refresh()},120000);
+ addEventListener('hashchange',nav);nav();await refresh();setInterval(()=>{if(state.data)renderStatus()},60000);setInterval(()=>{if(!document.hidden&&!state.imported)refresh()},120000);
 }
-if(typeof module!=='undefined')module.exports={validate,deltas,stats,rosterMovement,remaining,catchup};
+if(typeof module!=='undefined')module.exports={validate,deltas,stats,rosterMovement,remaining,catchup,normalizeEvent,validateArchive,mergeSnapshots};
 if(typeof document!=='undefined')document.addEventListener('DOMContentLoaded',init);
